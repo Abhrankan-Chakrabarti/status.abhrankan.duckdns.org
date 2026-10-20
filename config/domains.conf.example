@@ -1,0 +1,9 @@
+# /etc/abhrankan/domains.conf
+# List of domain names to monitor certificate expiration for.
+# Each entry will be checked against /etc/letsencrypt/live/<domain>/cert.pem
+
+abhrankan.duckdns.org
+status.abhrankan.duckdns.org
+cockpit.abhrankan.duckdns.org
+forensic.dpdns.org
+pixel.forensic.dpdns.org

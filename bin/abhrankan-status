@@ -1,0 +1,764 @@
+#!/bin/bash
+set -euo pipefail
+
+OUT_DIR="/var/www/status"
+HTML="$OUT_DIR/index.html"
+JSON="$OUT_DIR/status.json"
+
+CONFIG_FILE="/etc/abhrankan/domains.conf"
+
+mkdir -p "$OUT_DIR"
+
+###############################################################################
+# Basic information
+###############################################################################
+
+DATE_UTC="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+HOST="$(hostname)"
+
+###############################################################################
+# Service status
+###############################################################################
+
+NGINX_OK="$(systemctl is-active nginx 2>/dev/null || echo unknown)"
+COCKPIT_OK="$(systemctl is-active cockpit.socket 2>/dev/null || echo unknown)"
+
+###############################################################################
+# Listening ports
+###############################################################################
+
+LISTENERS="$(
+    ss -tln 2>/dev/null |
+    awk 'NR > 1 {print $4}' |
+    sort -u |
+    head -40
+)"
+
+if printf '%s\n' "$LISTENERS" | grep -Eq '(:80|:443)$'; then
+    NGINX_PORT_STATUS="present"
+else
+    NGINX_PORT_STATUS="missing"
+fi
+
+COCKPIT_BIND="$(
+    ss -tln 2>/dev/null |
+    awk '$4 ~ /:9090$/ {print $4}' |
+    head -1
+)"
+
+if [[ -n "$COCKPIT_BIND" ]]; then
+    COCKPIT_PORT_STATUS="present"
+else
+    COCKPIT_PORT_STATUS="missing"
+fi
+
+###############################################################################
+# Cockpit bind security
+###############################################################################
+
+if [[ "$COCKPIT_BIND" == "127.0.0.1:9090" ||
+      "$COCKPIT_BIND" == "[::1]:9090" ]]; then
+    COCKPIT_BIND_STATUS="healthy"
+elif [[ -z "$COCKPIT_BIND" ]]; then
+    COCKPIT_BIND_STATUS="unknown"
+else
+    COCKPIT_BIND_STATUS="warning"
+fi
+
+###############################################################################
+# Public IP
+###############################################################################
+
+PUBLIC_IP="$(
+    curl -4 -fsS --max-time 3 https://api.ipify.org 2>/dev/null ||
+    echo unknown
+)"
+
+###############################################################################
+# System resources
+###############################################################################
+
+DISK="$(
+    df -h / |
+    awk 'NR == 2 {
+        print $3 " used / " $2 " (" $5 ")"
+    }'
+)"
+
+MEM="$(
+    free -h |
+    awk '/^Mem:/ {
+        print $3 " used / " $2
+    }'
+)"
+
+LOAD="$(
+    awk '{
+        print $1 " / " $2 " / " $3
+    }' /proc/loadavg
+)"
+
+UPTIME="$(
+    uptime -p 2>/dev/null ||
+    uptime
+)"
+
+###############################################################################
+# Certificate inventory
+#
+# Each line in domains.conf represents one certificate to monitor.
+###############################################################################
+
+CERT_DOMAINS=()
+CERT_DAYS=()
+CERT_STATUS=()
+
+if [[ -f "$CONFIG_FILE" ]]; then
+
+    while IFS= read -r domain; do
+
+        [[ -z "$domain" ]] && continue
+        [[ "$domain" == \#* ]] && continue
+
+        cert="/etc/letsencrypt/live/$domain/cert.pem"
+
+        days="n/a"
+        status="unknown"
+
+        if [[ -f "$cert" ]]; then
+
+            end_date="$(
+                openssl x509 \
+                    -enddate \
+                    -noout \
+                    -in "$cert" 2>/dev/null |
+                sed 's/^notAfter=//'
+            )"
+
+            if [[ -n "$end_date" ]]; then
+
+                end_epoch="$(
+                    date -d "$end_date" +%s 2>/dev/null ||
+                    echo 0
+                )"
+
+                now_epoch="$(date +%s)"
+
+                if [[ "$end_epoch" -gt 0 ]]; then
+
+                    days="$(
+                        echo $(( (end_epoch - now_epoch) / 86400 ))
+                    )"
+
+                    if (( days < 0 )); then
+                        status="expired"
+                    elif (( days < 14 )); then
+                        status="critical"
+                    elif (( days < 30 )); then
+                        status="warning"
+                    else
+                        status="healthy"
+                    fi
+
+                fi
+            fi
+        fi
+
+        CERT_DOMAINS+=("$domain")
+        CERT_DAYS+=("$days")
+        CERT_STATUS+=("$status")
+
+    done < "$CONFIG_FILE"
+
+fi
+
+###############################################################################
+# Overall health
+###############################################################################
+
+OVERALL="healthy"
+
+if [[ "$NGINX_OK" != "active" ||
+      "$COCKPIT_OK" != "active" ||
+      "$NGINX_PORT_STATUS" != "present" ||
+      "$COCKPIT_PORT_STATUS" != "present" ]]; then
+    OVERALL="warning"
+fi
+
+if [[ "$COCKPIT_BIND_STATUS" == "warning" ]]; then
+    OVERALL="warning"
+fi
+
+for status in "${CERT_STATUS[@]}"; do
+
+    case "$status" in
+        expired|critical)
+            OVERALL="critical"
+            ;;
+        warning)
+            if [[ "$OVERALL" != "critical" ]]; then
+                OVERALL="warning"
+            fi
+            ;;
+    esac
+
+done
+
+###############################################################################
+# Serialize certificate arrays
+#
+# Unit Separator is used as a delimiter because it cannot normally occur
+# in a domain name or certificate status.
+###############################################################################
+
+CERT_DOMAINS_SERIALIZED=""
+
+for value in "${CERT_DOMAINS[@]}"; do
+    if [[ -z "$CERT_DOMAINS_SERIALIZED" ]]; then
+        CERT_DOMAINS_SERIALIZED="$value"
+    else
+        CERT_DOMAINS_SERIALIZED="${CERT_DOMAINS_SERIALIZED}"$'\x1f'"$value"
+    fi
+done
+
+CERT_DAYS_SERIALIZED=""
+
+for value in "${CERT_DAYS[@]}"; do
+    if [[ -z "$CERT_DAYS_SERIALIZED" ]]; then
+        CERT_DAYS_SERIALIZED="$value"
+    else
+        CERT_DAYS_SERIALIZED="${CERT_DAYS_SERIALIZED}"$'\x1f'"$value"
+    fi
+done
+
+CERT_STATUS_SERIALIZED=""
+
+for value in "${CERT_STATUS[@]}"; do
+    if [[ -z "$CERT_STATUS_SERIALIZED" ]]; then
+        CERT_STATUS_SERIALIZED="$value"
+    else
+        CERT_STATUS_SERIALIZED="${CERT_STATUS_SERIALIZED}"$'\x1f'"$value"
+    fi
+done
+
+###############################################################################
+# Export data for Python
+###############################################################################
+
+export DATE_UTC
+export HOST
+export OVERALL
+
+export NGINX_OK
+export COCKPIT_OK
+export NGINX_PORT_STATUS
+export COCKPIT_PORT_STATUS
+export COCKPIT_BIND
+export COCKPIT_BIND_STATUS
+
+export PUBLIC_IP
+export DISK
+export MEM
+export LOAD
+export UPTIME
+export LISTENERS
+
+export CERT_DOMAINS_SERIALIZED
+export CERT_DAYS_SERIALIZED
+export CERT_STATUS_SERIALIZED
+
+###############################################################################
+# Generate JSON
+###############################################################################
+
+JSON_TMP="$(mktemp "$OUT_DIR/status.json.XXXXXX")"
+
+python3 > "$JSON_TMP" <<'PY'
+import json
+import os
+
+def split(value):
+    if not value:
+        return []
+    return value.split("\x1f")
+
+domains = split(os.environ.get("CERT_DOMAINS_SERIALIZED", ""))
+days = split(os.environ.get("CERT_DAYS_SERIALIZED", ""))
+statuses = split(os.environ.get("CERT_STATUS_SERIALIZED", ""))
+
+certificates = {}
+
+for domain, day, status in zip(domains, days, statuses):
+    certificates[domain] = {
+        "days": day,
+        "status": status
+    }
+
+data = {
+    "generated": os.environ["DATE_UTC"],
+    "host": os.environ["HOST"],
+    "overall": os.environ["OVERALL"],
+
+    "nginx": os.environ["NGINX_OK"],
+    "cockpit_socket": os.environ["COCKPIT_OK"],
+
+    "nginx_ports": os.environ["NGINX_PORT_STATUS"],
+    "cockpit_port": os.environ["COCKPIT_PORT_STATUS"],
+
+    "cockpit_bind": os.environ.get("COCKPIT_BIND", ""),
+    "cockpit_bind_status": os.environ["COCKPIT_BIND_STATUS"],
+
+    "public_ip": os.environ["PUBLIC_IP"],
+
+    "certificates": certificates,
+
+    "disk": os.environ["DISK"],
+    "memory": os.environ["MEM"],
+    "load": os.environ["LOAD"],
+    "uptime": os.environ["UPTIME"]
+}
+
+print(json.dumps(data, indent=2))
+PY
+
+chmod 644 "$JSON_TMP"
+mv "$JSON_TMP" "$JSON"
+
+###############################################################################
+# Generate certificate HTML
+###############################################################################
+
+CERT_HTML="$(
+python3 <<'PY'
+import html
+import os
+
+def split(value):
+    if not value:
+        return []
+    return value.split("\x1f")
+
+domains = split(os.environ.get("CERT_DOMAINS_SERIALIZED", ""))
+days = split(os.environ.get("CERT_DAYS_SERIALIZED", ""))
+statuses = split(os.environ.get("CERT_STATUS_SERIALIZED", ""))
+
+if not domains:
+    print("""
+<div class="card">
+  <h2>Certificates</h2>
+  <div class="val warn">No certificates configured</div>
+</div>
+""")
+    raise SystemExit
+
+for domain, day, status in zip(domains, days, statuses):
+
+    if status == "healthy":
+        css = "ok"
+    elif status == "warning":
+        css = "warn"
+    else:
+        css = "bad"
+
+    if day == "n/a":
+        expiry = "n/a"
+    else:
+        expiry = f"{html.escape(day)} days left"
+
+    print(f"""
+<div class="card">
+  <h2>Certificate</h2>
+  <div class="domain">{html.escape(domain)}</div>
+  <div class="val {css}">
+    {html.escape(status)} · {expiry}
+  </div>
+</div>
+""")
+PY
+)"
+
+export CERT_HTML
+
+###############################################################################
+# CSS classes
+###############################################################################
+
+NGINX_CLASS="ok"
+
+if [[ "$NGINX_OK" != "active" ]]; then
+    NGINX_CLASS="bad"
+fi
+
+COCKPIT_CLASS="ok"
+
+if [[ "$COCKPIT_OK" != "active" ]]; then
+    COCKPIT_CLASS="bad"
+fi
+
+case "$OVERALL" in
+    healthy)
+        OVERALL_CLASS="ok"
+        ;;
+    warning)
+        OVERALL_CLASS="warn"
+        ;;
+    *)
+        OVERALL_CLASS="bad"
+        ;;
+esac
+
+export NGINX_CLASS
+export COCKPIT_CLASS
+export OVERALL_CLASS
+
+###############################################################################
+# Generate HTML
+###############################################################################
+
+HTML_TMP="$(mktemp "$OUT_DIR/index.html.XXXXXX")"
+
+python3 > "$HTML_TMP" <<'PY'
+import html
+import os
+
+def e(name):
+    return html.escape(os.environ.get(name, ""))
+
+document = f"""<!DOCTYPE html>
+<html lang="en">
+
+<head>
+
+<meta charset="UTF-8">
+
+<meta
+    name="viewport"
+    content="width=device-width, initial-scale=1.0"
+>
+
+<meta
+    name="robots"
+    content="noindex, nofollow, noarchive"
+>
+
+<meta
+    name="theme-color"
+    content="#0d1117"
+>
+
+<title>Status · abhrankan</title>
+
+<style>
+
+:root {{
+    --bg: #0d1117;
+    --text: #c9d1d9;
+    --dim: #8b949e;
+    --card: #161b22;
+    --border: #30363d;
+    --ok: #238636;
+    --warn: #d29922;
+    --bad: #da3633;
+    --link: #58a6ff;
+}}
+
+* {{
+    box-sizing: border-box;
+}}
+
+body {{
+    font-family:
+        -apple-system,
+        BlinkMacSystemFont,
+        "Segoe UI",
+        Helvetica,
+        Arial,
+        sans-serif;
+
+    background: var(--bg);
+    color: var(--text);
+
+    line-height: 1.5;
+
+    max-width: 760px;
+
+    margin: 0 auto;
+
+    padding: 2rem 1rem;
+}}
+
+h1 {{
+    color: #f0f6fc;
+    font-size: 1.5rem;
+    margin: 0 0 .25rem;
+}}
+
+h2 {{
+    margin: 0 0 .4rem;
+
+    font-size: .8rem;
+
+    color: var(--dim);
+
+    font-weight: 600;
+
+    text-transform: uppercase;
+
+    letter-spacing: .03em;
+}}
+
+.sub {{
+    color: var(--dim);
+
+    font-size: .9rem;
+
+    margin-bottom: 1.5rem;
+}}
+
+.grid {{
+    display: grid;
+
+    grid-template-columns: 1fr 1fr;
+
+    gap: .75rem;
+}}
+
+@media (max-width: 560px) {{
+    .grid {{
+        grid-template-columns: 1fr;
+    }}
+}}
+
+.card {{
+    border: 1px solid var(--border);
+
+    background: var(--card);
+
+    border-radius: 6px;
+
+    padding: .9rem 1rem;
+}}
+
+.val {{
+    font-size: 1rem;
+
+    word-break: break-word;
+}}
+
+.domain {{
+    font-family:
+        ui-monospace,
+        SFMono-Regular,
+        Menlo,
+        Monaco,
+        Consolas,
+        monospace;
+
+    font-size: .9rem;
+
+    margin-bottom: .25rem;
+
+    word-break: break-all;
+}}
+
+.ok {{
+    color: var(--ok);
+}}
+
+.warn {{
+    color: var(--warn);
+}}
+
+.bad {{
+    color: var(--bad);
+}}
+
+pre {{
+    background: var(--bg);
+
+    border: 1px solid var(--border);
+
+    border-radius: 6px;
+
+    padding: .75rem;
+
+    overflow-x: auto;
+
+    font-size: .8rem;
+
+    color: var(--dim);
+}}
+
+footer {{
+    margin-top: 2rem;
+
+    font-size: .8rem;
+
+    color: var(--dim);
+
+    border-top: 1px solid var(--border);
+
+    padding-top: 1rem;
+}}
+
+a {{
+    color: var(--link);
+
+    text-decoration: none;
+}}
+
+a:hover {{
+    text-decoration: underline;
+}}
+
+</style>
+
+</head>
+
+<body>
+
+<h1>Status</h1>
+
+<p class="sub">
+Read-only snapshot · {e("HOST")} · {e("DATE_UTC")}
+</p>
+
+<div class="grid">
+
+    <div class="card">
+        <h2>Overall</h2>
+
+        <div class="val {e("OVERALL_CLASS")}">
+            {e("OVERALL")}
+        </div>
+    </div>
+
+    <div class="card">
+        <h2>Public IP</h2>
+
+        <div class="val">
+            {e("PUBLIC_IP")}
+        </div>
+    </div>
+
+    <div class="card">
+        <h2>Nginx</h2>
+
+        <div class="val {e("NGINX_CLASS")}">
+            {e("NGINX_OK")}
+        </div>
+    </div>
+
+    <div class="card">
+        <h2>Cockpit socket</h2>
+
+        <div class="val {e("COCKPIT_CLASS")}">
+            {e("COCKPIT_OK")}
+        </div>
+    </div>
+
+    <div class="card">
+        <h2>Nginx ports</h2>
+
+        <div class="val">
+            {e("NGINX_PORT_STATUS")}
+        </div>
+    </div>
+
+    <div class="card">
+        <h2>Cockpit port</h2>
+
+        <div class="val">
+            {e("COCKPIT_PORT_STATUS")}
+        </div>
+    </div>
+
+    <div class="card">
+        <h2>Cockpit bind</h2>
+
+        <div class="val">
+            {e("COCKPIT_BIND")}<br>
+
+            <span class="{e("COCKPIT_BIND_STATUS")}">
+                {e("COCKPIT_BIND_STATUS")}
+            </span>
+        </div>
+    </div>
+
+    <div class="card">
+        <h2>Load / Uptime</h2>
+
+        <div class="val">
+            {e("LOAD")}<br>
+
+            <span
+                style="color:var(--dim);font-size:.9rem"
+            >
+                {e("UPTIME")}
+            </span>
+        </div>
+    </div>
+
+    <div class="card">
+        <h2>Disk</h2>
+
+        <div class="val">
+            {e("DISK")}
+        </div>
+    </div>
+
+    <div class="card">
+        <h2>Memory</h2>
+
+        <div class="val">
+            {e("MEM")}
+        </div>
+    </div>
+
+</div>
+
+<h2 style="margin-top:1.5rem;margin-bottom:.75rem">
+    Certificates
+</h2>
+
+<div class="grid">
+
+{os.environ.get("CERT_HTML", "")}
+
+</div>
+
+<div
+    class="card"
+    style="margin-top:.75rem"
+>
+
+    <h2>Listening sockets</h2>
+
+    <pre>{e("LISTENERS")}</pre>
+
+</div>
+
+<footer>
+
+    Private status page · not for public indexing<br>
+
+    <a href="/status.json">
+        status.json
+    </a>
+
+</footer>
+
+</body>
+
+</html>
+"""
+
+print(document)
+PY
+
+chmod 644 "$HTML_TMP"
+mv "$HTML_TMP" "$HTML"
+
+echo "Status written to:"
+echo "  $HTML"
+echo "  $JSON"

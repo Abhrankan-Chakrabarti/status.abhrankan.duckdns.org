@@ -1,0 +1,129 @@
+#!/bin/bash
+set -euo pipefail
+
+CONFIG_DIR="/etc/abhrankan"
+CONFIG_FILE="$CONFIG_DIR/domains.conf"
+
+mkdir -p "$CONFIG_DIR"
+touch "$CONFIG_FILE"
+
+chmod 600 "$CONFIG_FILE"
+
+usage() {
+    cat <<USAGE
+Usage:
+  abhrankan-domain list
+  abhrankan-domain add <domain>
+  abhrankan-domain remove <domain>
+
+Commands:
+  list              List monitored certificate domains
+  add <domain>      Add a domain to the certificate inventory
+  remove <domain>   Remove a domain from the inventory
+USAGE
+}
+
+valid_domain() {
+    [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]
+}
+
+domain_exists() {
+    grep -Fxq "$1" "$CONFIG_FILE"
+}
+
+case "${1:-}" in
+
+    list)
+        echo "Certificate inventory:"
+        echo
+
+        found=0
+
+        while IFS= read -r domain; do
+            [[ -z "$domain" ]] && continue
+            [[ "$domain" == \#* ]] && continue
+
+            found=1
+
+            cert="/etc/letsencrypt/live/$domain/cert.pem"
+
+            if [[ -f "$cert" ]]; then
+                echo "  $domain"
+            else
+                echo "  $domain  [certificate not found]"
+            fi
+        done < "$CONFIG_FILE"
+
+        if [[ "$found" -eq 0 ]]; then
+            echo "  (empty)"
+        fi
+        ;;
+
+    add)
+        if [[ $# -ne 2 ]]; then
+            echo "Error: add requires a domain." >&2
+            usage >&2
+            exit 2
+        fi
+
+        domain="$2"
+
+        if ! valid_domain "$domain"; then
+            echo "Error: invalid domain: $domain" >&2
+            exit 2
+        fi
+
+        if domain_exists "$domain"; then
+            echo "Already monitored: $domain"
+            exit 0
+        fi
+
+        printf '%s\n' "$domain" >> "$CONFIG_FILE"
+
+        echo "Added: $domain"
+
+        if [[ -f "/etc/letsencrypt/live/$domain/cert.pem" ]]; then
+            echo "Certificate: found"
+        else
+            echo "Certificate: not found yet"
+        fi
+        ;;
+
+    remove)
+        if [[ $# -ne 2 ]]; then
+            echo "Error: remove requires a domain." >&2
+            usage >&2
+            exit 2
+        fi
+
+        domain="$2"
+
+        if ! domain_exists "$domain"; then
+            echo "Not monitored: $domain"
+            exit 1
+        fi
+
+        tmp="$(mktemp)"
+
+        awk -v target="$domain" '
+            $0 != target {
+                print
+            }
+        ' "$CONFIG_FILE" > "$tmp"
+
+        chmod 600 "$tmp"
+        mv "$tmp" "$CONFIG_FILE"
+
+        echo "Removed: $domain"
+        ;;
+
+    -h|--help)
+        usage
+        ;;
+
+    *)
+        usage >&2
+        exit 2
+        ;;
+
+esac
